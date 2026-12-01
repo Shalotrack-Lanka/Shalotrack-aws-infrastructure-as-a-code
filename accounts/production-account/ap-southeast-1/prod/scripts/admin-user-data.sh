@@ -91,6 +91,30 @@ if [ -z "$GATEWAY_COMMAND_API_KEY" ]; then
     exit 1
 fi
 
+# Bank slips (payment documents) are stored in a PRIVATE Supabase Storage bucket, not inside the container
+# (a container refresh or instance replacement would delete them). Create these four parameters once:
+#   aws ssm put-parameter --name "/shalotrack/prod/admin/slips_storage_key"      --type SecureString --value "..."
+#   aws ssm put-parameter --name "/shalotrack/prod/admin/slips_storage_secret"   --type SecureString --value "..."
+#   aws ssm put-parameter --name "/shalotrack/prod/admin/slips_storage_bucket"   --type String --value "<bucket name>"
+#   aws ssm put-parameter --name "/shalotrack/prod/admin/slips_storage_endpoint" --type String \
+#       --value "https://<admin-project-ref>.storage.supabase.co/storage/v1/s3"
+# A missing parameter must NOT stop the whole ERP from booting, so it falls back to the local folder and says so
+# loudly: slips saved that way are lost at the next refresh, so fix the parameters straight away.
+SLIPS_KEY=$(aws ssm get-parameter --name "/shalotrack/prod/admin/slips_storage_key" \
+    --with-decryption --query "Parameter.Value" --output text 2>/dev/null || true)
+SLIPS_SECRET=$(aws ssm get-parameter --name "/shalotrack/prod/admin/slips_storage_secret" \
+    --with-decryption --query "Parameter.Value" --output text 2>/dev/null || true)
+SLIPS_BUCKET=$(aws ssm get-parameter --name "/shalotrack/prod/admin/slips_storage_bucket" \
+    --query "Parameter.Value" --output text 2>/dev/null || true)
+SLIPS_ENDPOINT=$(aws ssm get-parameter --name "/shalotrack/prod/admin/slips_storage_endpoint" \
+    --query "Parameter.Value" --output text 2>/dev/null || true)
+SLIPS_DRIVER="supabase"
+if [ -z "$SLIPS_KEY" ] || [ -z "$SLIPS_SECRET" ] || [ -z "$SLIPS_BUCKET" ] || [ -z "$SLIPS_ENDPOINT" ]; then
+    echo "ERROR: one of the /shalotrack/prod/admin/slips_storage_* parameters is missing or empty in SSM." >&2
+    echo "ERROR: bank slips will be stored INSIDE THE CONTAINER and lost at the next refresh. Fix SSM and refresh." >&2
+    SLIPS_DRIVER="local"
+fi
+
 # ─── 3. Start admin application container ─────────────────────────────────────
 docker run -d \
     --restart always \
@@ -120,6 +144,14 @@ docker run -d \
     -e SESSION_PATH="/" \
     -e SESSION_DOMAIN=".shalotrack.com" \
     -e RUN_SCHEDULER="1" \
+    -e SESSION_SECURE_COOKIE="true" \
+    -e TRUSTED_PROXIES="10.0.0.0/16" \
+    -e BANK_SLIPS_DRIVER="$SLIPS_DRIVER" \
+    -e SUPABASE_STORAGE_KEY="$SLIPS_KEY" \
+    -e SUPABASE_STORAGE_SECRET="$SLIPS_SECRET" \
+    -e SUPABASE_STORAGE_BUCKET="$SLIPS_BUCKET" \
+    -e SUPABASE_STORAGE_ENDPOINT="$SLIPS_ENDPOINT" \
+    -e SUPABASE_STORAGE_REGION="ap-southeast-1" \
     ${ecr_url}:latest
 
 # Block until the Laravel health endpoint responds 200.
